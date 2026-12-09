@@ -1,0 +1,111 @@
+# e18 fork release: newest upstream release tag + the e18 patches (branch e18-patches), published as vX.Y.Z-e18 with the
+# upstream asset names, so the admin "Update" button (which reads this fork's releases/latest) installs a patched binary.
+# A patch that no longer applies or a failing test stops here: no release, the button shows no update.
+name: e18 sync
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream tag to build (default: newest upstream release)'
+        required: false
+      force:
+        description: 'Rebuild even if the e18 release exists (e.g. after a patch change)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: e18-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: james-6-23/codex2api
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pick the upstream tag
+        id: pick
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          [ -n "$tag" ] || tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          rel="${tag}-e18"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"; echo "rel=$rel" >> "$GITHUB_OUTPUT"
+          if gh release view "$rel" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "$rel already released"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out upstream tag and apply e18 patches
+        if: steps.pick.outputs.skip == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q src && cd src
+          git config user.name "e18-sync"; git config user.email "e18-sync@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git remote add fork "https://x-access-token:${GH_TOKEN}@github.com/$GITHUB_REPOSITORY.git"
+          git fetch -q --tags upstream
+          git fetch -q fork "e18-patches:refs/heads/e18-patches"
+          base=$(git describe --tags --abbrev=0 --match 'v*' e18-patches)
+          echo "patches: $base..e18-patches"; git log --oneline "$base..e18-patches"
+          git checkout -q "${{ steps.pick.outputs.tag }}"
+          git cherry-pick "$base..e18-patches"
+
+      - uses: actions/setup-go@v6
+        if: steps.pick.outputs.skip == 'false'
+        with:
+          go-version-file: src/go.mod
+      - uses: actions/setup-node@v5
+        if: steps.pick.outputs.skip == 'false'
+        with:
+          node-version: 22
+
+      - name: Test the patched packages
+        if: steps.pick.outputs.skip == 'false'
+        working-directory: src
+        run: |
+          go vet ./proxy/ ./admin/
+          go test ./admin/ -count=1
+          go test ./proxy/ -count=1 -run 'RelayPromptCacheKey|ChatCompletions|Relay'
+
+      - name: Build release assets
+        if: steps.pick.outputs.skip == 'false'
+        working-directory: src
+        shell: bash
+        env:
+          VERSION: ${{ steps.pick.outputs.rel }}
+        run: |
+          set -euo pipefail
+          (cd frontend && npm ci && VITE_APP_VERSION="$VERSION" npm run build)
+          version="${VERSION#v}"; mkdir -p dist
+          for arch in arm64 amd64; do
+            w="build/linux_$arch"; mkdir -p "$w"
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -ldflags="-s -w -X github.com/codex2api/internal/version.Version=${VERSION}" -o "$w/codex2api" .
+            cp .env.example README.md "$w/"
+            tar -C "$w" -czf "dist/codex2api_${version}_linux_${arch}.tar.gz" .
+          done
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+
+      - name: Tag and release
+        if: steps.pick.outputs.skip == 'false'
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          rel="${{ steps.pick.outputs.rel }}"
+          git tag -f "$rel" && git push -f fork "refs/tags/$rel"
+          gh release delete "$rel" -R "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+          gh release create "$rel" -R "$GITHUB_REPOSITORY" --latest --verify-tag \
+            --title "$rel" --notes "Upstream ${{ steps.pick.outputs.tag }} + e18 patches:
+          $(git log --format='- %s' "${{ steps.pick.outputs.tag }}..HEAD")" dist/*
