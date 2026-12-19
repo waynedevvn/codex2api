@@ -57,7 +57,7 @@ jobs:
           git remote add fork "https://x-access-token:${GH_TOKEN}@github.com/$GITHUB_REPOSITORY.git"
           git fetch -q --tags upstream
           git fetch -q fork "e18-patches:refs/heads/e18-patches"
-          base=$(git describe --tags --abbrev=0 --match 'v*' e18-patches)
+          base=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-e18*' e18-patches)   # fork tags vX-e18 would hide the patches
           echo "patches: $base..e18-patches"; git log --oneline "$base..e18-patches"
           git checkout -q "${{ steps.pick.outputs.tag }}"
           git cherry-pick "$base..e18-patches"
