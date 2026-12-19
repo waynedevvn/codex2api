@@ -51,10 +51,8 @@ func sanitizeCodexAlphaSearchBody(rawBody []byte) []byte {
 	return sanitized
 }
 
-// CodexAlphaSearchHandler 透传 Codex CLI 的 standalone 联网搜索（issue #359）。
-//
-// 端点只存在于 ChatGPT 后端，用一个可调度的 ChatGPT OAuth 账号的凭据实时转发，
-// 请求体与响应（含上游错误状态码）原样透传，不在本地解析或伪造搜索结果。
+// CodexAlphaSearchHandler 优先透传 Codex CLI 的 standalone 联网搜索（issue #359），
+// 无可用 ChatGPT OAuth 账号时通过 OpenAI Responses 中转的 web_search 工具检索。
 func (h *Handler) CodexAlphaSearchHandler(c *gin.Context) {
 	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, codexAlphaSearchBodyLimit))
 	if err != nil {
@@ -66,6 +64,15 @@ func (h *Handler) CodexAlphaSearchHandler(c *gin.Context) {
 	if h.inspectPromptFilterOpenAI(c, rawBody, "/v1/alpha/search", model) {
 		return
 	}
+	apiKeyID := requestAPIKeyID(c)
+	searchFilter := applyAffinityGroupRouting(c, resolveRequestSessionIdentity(c.Request.Header, rawBody), excludeRelayAccountsFilter(nil))
+	account := h.store.NextExcludingWithFilter(apiKeyID, nil, searchFilter)
+	if account == nil {
+		h.codexAlphaSearchRelay(c, rawBody)
+		return
+	}
+	defer h.store.Release(account)
+
 	continuousRetryPolicy := continuousRetryPolicyForCall(nil)
 	rememberContinuousRetryPolicyForRequest(c, continuousRetryPolicy)
 	stopRetryDeadline := installContinuousRetryHTTPDeadline(c, continuousRetryPolicy, continuousRetryProtocolResponses)
@@ -73,18 +80,6 @@ func (h *Handler) CodexAlphaSearchHandler(c *gin.Context) {
 	stopRetryKeepalive := installContinuousRetryHTTPInformationalKeepalive(c)
 	defer stopRetryKeepalive()
 	activateContinuousRetryKeepalive(c.Request.Context())
-
-	apiKeyID := requestAPIKeyID(c)
-	// 搜索端点只存在于 ChatGPT 后端，relay/Grok 账号无从代答。
-	searchFilter := applyAffinityGroupRouting(c, resolveRequestSessionIdentity(c.Request.Header, rawBody), func(a *auth.Account) bool {
-		return !a.IsRelayStyle()
-	})
-	account := h.store.NextExcludingWithFilter(apiKeyID, nil, searchFilter)
-	if account == nil {
-		api.SendError(c, api.ErrServiceUnavailable)
-		return
-	}
-	defer h.store.Release(account)
 
 	apiKey := strings.TrimSpace(strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer "))
 	resp, err := ForwardCodexAlphaSearch(

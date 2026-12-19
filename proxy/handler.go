@@ -4178,6 +4178,10 @@ func outputGuardHTTPGateArmed() bool {
 
 // Responses 处理 /v1/responses 请求（原生透传，增强输入验证）
 func (h *Handler) Responses(c *gin.Context) {
+	h.responses(c, false)
+}
+
+func (h *Handler) responses(c *gin.Context, alphaSearch bool) {
 	// 1. 读取请求体
 	handlerStart := time.Now()
 	rawBody, err := readRawRequestBody(c)
@@ -4330,7 +4334,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	sessionIdentity := resolveRequestSessionIdentity(c.Request.Header, rawBody)
 	apiKeyID := requestAPIKeyID(c)
 	affinityKey := sessionAffinityKey(sessionIdentity.affinityID, apiKeyID)
-	turnContinuation := codexTurnContinuationToken(c.Request.Header, rawBody) != ""
+	turnContinuation := !alphaSearch && codexTurnContinuationToken(c.Request.Header, rawBody) != ""
 	var turnAccountID int64
 	var turnContinuationPinned bool
 	if turnContinuation && pin == nil {
@@ -4399,7 +4403,7 @@ func (h *Handler) Responses(c *gin.Context) {
 	if pin == nil {
 		accountFilter = h.withRequestModelCooldownFilter(c, c.Request.Context(), effectiveModel, accountFilter)
 	}
-	if continuationUnavailable {
+	if continuationUnavailable || alphaSearch {
 		accountFilter = responsesContinuationRelayFilter(accountFilter)
 	}
 	accountFilter = h.applyUpstreamChannelFilterWithGate(c, effectiveModel, accountFilter, rateLimitGate)
@@ -4437,6 +4441,14 @@ func (h *Handler) Responses(c *gin.Context) {
 	var lastStatusCode int
 	var lastBody []byte
 	var lastRetryAfter string
+	sendFinalUpstreamError := h.sendFinalUpstreamError
+	if alphaSearch {
+		sendFinalUpstreamError = func(c *gin.Context, status int, body []byte) {
+			if claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
+				writeAlphaSearchRelayError(c, status, body)
+			}
+		}
+	}
 	retryExclusions := newRetryAccountExclusions()
 	var wsHTTPFallback websocketHTTPFallbackState
 	invalidEncryptedContentRetried := false
@@ -4519,14 +4531,14 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !claimContinuousRetryTerminal(c, continuousRetryProtocolResponses) {
 				return
 			}
-			if lastStatusCode > 0 && len(lastBody) > 0 {
+			if lastStatusCode > 0 && (alphaSearch || len(lastBody) > 0) {
 				if lastRetryAfter != "" {
 					c.Header("Retry-After", lastRetryAfter)
 				}
 				if isStream && writeCommittedResponsesRetryError(c, usageLogErrorMessage(lastStatusCode, lastBody)) {
 					return
 				}
-				h.sendFinalUpstreamError(c, lastStatusCode, lastBody)
+				sendFinalUpstreamError(c, lastStatusCode, lastBody)
 				return
 			}
 			if compactionAffinity.Known {
@@ -4570,6 +4582,10 @@ func (h *Handler) Responses(c *gin.Context) {
 					return
 				}
 				c.JSON(http.StatusServiceUnavailable, clientErrorH(c, concurrencySaturatedError()))
+				return
+			}
+			if alphaSearch {
+				api.SendError(c, api.ErrServiceUnavailable)
 				return
 			}
 			if msg, ok := h.unsupportedModelPoolMessage(apiKeyID, retryExclusions.ForSelection(), effectiveModel, dispatchPolicy); ok {
@@ -4648,7 +4664,9 @@ func (h *Handler) Responses(c *gin.Context) {
 
 		// 透传下游请求头用于指纹学习
 		downstreamHeaders := c.Request.Header.Clone()
-		if quotaFailover {
+		if alphaSearch {
+			deleteHeaderCaseInsensitive(downstreamHeaders, codexTurnStateHeader)
+		} else if quotaFailover {
 			downstreamHeaders.Del(codexTurnStateHeader)
 		}
 
@@ -4899,7 +4917,7 @@ func (h *Handler) Responses(c *gin.Context) {
 				if isStream && writeCommittedResponsesRetryError(c, usageLogErrorMessage(resp.StatusCode, errBody)) {
 					return
 				}
-				h.sendFinalUpstreamError(c, resp.StatusCode, errBody)
+				sendFinalUpstreamError(c, resp.StatusCode, errBody)
 				return
 			}
 			// Grok 降智检测:拿到 200 后先扣流判定,缺思考即丢弃响应换号(issue #587)。
@@ -4929,7 +4947,7 @@ func (h *Handler) Responses(c *gin.Context) {
 			// heartbeat has committed the downstream headers. Never publish an
 			// account-bound turn-state token from an attempt that is not yet known
 			// to be successful.
-			if (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) && !continuousRetryDeadlineActive(c.Request.Context()) {
+			if !alphaSearch && (!isStream || !continuousRetryBuffersAttempts(continuousRetryPolicy)) && !continuousRetryDeadlineActive(c.Request.Context()) {
 				relayCodexTurnStateResponseHeader(c, affinityKey, account, attemptEffectiveModel, resp.Header)
 			}
 			if isGrokNativeRouteResponse(resp) {
@@ -5354,6 +5372,20 @@ func (h *Handler) Responses(c *gin.Context) {
 				}
 				continue
 			}
+			var searchResponse alphaSearchRelayResponse
+			if alphaSearch && outcome.logStatusCode == http.StatusOK {
+				var valid bool
+				searchResponse, valid = translateAlphaSearchRelayResponse(nonStreamResponseBody)
+				if !valid {
+					nonStreamFailure = &streamOutcome{
+						logStatusCode:  http.StatusBadGateway,
+						failureKind:    "server",
+						failureMessage: alphaSearchRelayInvalidResponse,
+						penalize:       true,
+					}
+					outcome = *nonStreamFailure
+				}
+			}
 			if outcome.logStatusCode == http.StatusOK {
 				if !claimContinuousRetrySuccess(c, continuousRetryProtocolResponses) {
 					_ = streamAttempt.Close()
@@ -5419,7 +5451,9 @@ func (h *Handler) Responses(c *gin.Context) {
 			if !isStream && nonStreamFailure != nil && readErr == nil {
 				status := safeGrokNativeHTTPStatus(outcome.logStatusCode)
 				if !writeCommittedResponsesRetryError(c, outcome.failureMessage) {
-					if len(nonStreamResponseBody) > 0 && gjson.ValidBytes(nonStreamResponseBody) {
+					if alphaSearch {
+						sendFinalUpstreamError(c, status, nonStreamResponseBody)
+					} else if len(nonStreamResponseBody) > 0 && gjson.ValidBytes(nonStreamResponseBody) {
 						c.Data(status, nonStreamContentType, nonStreamResponseBody)
 					} else {
 						c.JSON(status, gin.H{
@@ -5433,9 +5467,13 @@ func (h *Handler) Responses(c *gin.Context) {
 						"error": gin.H{"message": clientMessage(c, "读取 OpenAI Responses 响应失败"), "type": "upstream_error"},
 					})
 				}
-			} else if !isStream && outcome.logStatusCode == http.StatusOK && len(nonStreamResponseBody) > 0 {
+			} else if !isStream && outcome.logStatusCode == http.StatusOK && (alphaSearch || len(nonStreamResponseBody) > 0) {
 				copyGrokNativeResponseHeaders(c, resp.Header)
-				c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				if alphaSearch {
+					c.JSON(http.StatusOK, searchResponse)
+				} else {
+					c.Data(http.StatusOK, nonStreamContentType, nonStreamResponseBody)
+				}
 				h.recordCompactionProvenanceFromPayload(context.Background(), account, nonStreamResponseBody)
 			}
 			if outcome.logStatusCode != http.StatusOK {
